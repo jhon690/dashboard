@@ -479,9 +479,9 @@ function getVerificado(c){
   return vals;
 }
 
-function getCanal(c){ const a=c.attributions||[]; for(const x of a){if(x.medium)return x.medium.charAt(0).toUpperCase()+x.medium.slice(1).toLowerCase();} return 'Desconocido'; }
-function getAnuncio(c){ const a=c.attributions||[]; const last=a.find(x=>x.isLast)||a[a.length-1]||null; return (last&&last.adName)?last.adName:'Sin anuncio'; }
-function getAllAnuncios(c){ const a=c.attributions||[]; const names=[...new Set(a.map(x=>x.adName).filter(Boolean))]; return names.length?names:['Sin anuncio']; }
+function getCanal(c){ const a=c.attributions||[]; for(const x of a){if(x.medium)return x.medium.charAt(0).toUpperCase()+x.medium.slice(1).toLowerCase();} const src=c.attributionSource||c.lastAttributionSource||{}; if(src.medium)return src.medium.charAt(0).toUpperCase()+src.medium.slice(1).toLowerCase(); return 'Desconocido'; }
+function getAnuncio(c){ const a=c.attributions||[]; const last=a.find(x=>x.isLast)||a[a.length-1]||null; if(last&&last.adName)return last.adName; const src=c.lastAttributionSource||c.attributionSource||{}; return src.adName||'Sin anuncio'; }
+function getAllAnuncios(c){ const a=c.attributions||[]; const names=[...new Set(a.map(x=>x.adName).filter(Boolean))]; if(names.length)return names; const src=c.lastAttributionSource||c.attributionSource||{}; return src.adName?[src.adName]:['Sin anuncio']; }
 function getEstado(c){ const cf=(c.customFields||[]).find(f=>f.id===ESTADO_FIELD_ID); return (cf&&cf.value)?cf.value:'Sin estado'; }
 
 let allContacts=[], filteredContacts=[];
@@ -518,20 +518,23 @@ function startCountdown(){ if(countdownTimer)clearInterval(countdownTimer); coun
 function getToken(){ return sessionStorage.getItem('ghl_token')||''; }
 function getHeaders(){ return {'accept':'application/json','authorization':`Bearer ${getToken()}`,'version':'2021-07-28'}; }
 
-async function apiFetch(url,opts={}){ const res=await fetch(url,{headers:getHeaders(),...opts}); if(!res.ok)throw new Error(`${res.status}`); return res.json(); }
+async function apiFetch(url,opts={}){ const headers={...getHeaders()}; if(opts.body) headers['Content-Type']='application/json'; const res=await fetch(url,{headers,...opts}); if(!res.ok)throw new Error(`${res.status}`); return res.json(); }
 
 async function fetchAllContacts(){
-  let pages=0,contacts=[],nextUrl=`https://services.leadconnectorhq.com/contacts/?locationId=${LOCATION_ID}&limit=100`;
-  while(nextUrl){
+  let pages=0,contacts=[],searchAfter=null;
+  while(true){
     pages++;
-    const data=await apiFetch(nextUrl);
+    const body={locationId:LOCATION_ID,pageLimit:100};
+    if(searchAfter) body.searchAfter=searchAfter;
+    const data=await apiFetch('https://services.leadconnectorhq.com/contacts/search',{method:'POST',body:JSON.stringify(body)});
     const batch=data.contacts||[];
     contacts=contacts.concat(batch);
-    nextUrl=(data.meta&&data.meta.nextPageUrl)?data.meta.nextPageUrl:null;
     setProgress(Math.min(88,pages*7));
-    // Encolar tareas de este lote inmediatamente sin esperar al resto
     if(batch.length) queueBatch(batch);
-    if(!batch.length)break;
+    if(!batch.length) break;
+    const last=batch[batch.length-1];
+    searchAfter=last.searchAfter||null;
+    if(!searchAfter) break;
   }
   return {contacts,pages};
 }
@@ -814,7 +817,7 @@ function applyFilters(){
 
   filteredContacts=allContacts.filter(c=>{
     if(q){if(![(getName(c)||''),(c.phone||''),(c.email||'')].join(' ').toLowerCase().includes(q))return false;}
-    if(desde||hasta){const raw=c.lastActivity||c.dateAdded;const d=raw?new Date(raw):null;if(!d)return false;if(desde&&d<desde)return false;if(hasta&&d>hasta)return false;}
+    if(desde||hasta){const raw=c.lastActivity||c.dateUpdated||c.dateAdded;const d=raw?new Date(raw):null;if(!d)return false;if(desde&&d<desde)return false;if(hasta&&d>hasta)return false;}
     if(selections.estado.size&&!selections.estado.has(getEstado(c)))return false;
     if(selections.tag.size&&![...selections.tag].every(t=>(c.tags||[]).includes(t)))return false;
     if(selections.asignado.size&&!selections.asignado.has(agentName(c.assignedTo)))return false;
@@ -1795,7 +1798,7 @@ function renderTable(){
       <td><span class="agent-badge">👤 ${agentName(c.assignedTo)}</span></td>
       <td><span class="canal-badge">📡 ${getCanal(c)}</span></td>
       <td style="font-size:0.72rem;max-width:160px">${getAllAnuncios(c).filter(a=>a!=='Sin anuncio').map(a=>`<span style="display:inline-block;background:#1e2a3a;color:#63b3ed;padding:2px 7px;border-radius:12px;margin:1px;font-size:0.68rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:155px" title="${a}">📢 ${a}</span>`).join('')||'<span style="color:#4a5568">—</span>'}</td>
-      <td style="color:#718096;font-size:0.72rem">${(c.lastActivity||c.dateAdded)?new Date(c.lastActivity||c.dateAdded).toLocaleDateString('es-CO'):'—'}</td>
+      <td style="color:#718096;font-size:0.72rem">${(c.lastActivity||c.dateUpdated||c.dateAdded)?new Date(c.lastActivity||c.dateUpdated||c.dateAdded).toLocaleDateString('es-CO'):'—'}</td>
       <td>${(()=>{
         const isNoAplica = NO_APLICA_ESTADOS.includes(estado);
         if(!isNoAplica) return '<span style="color:#4a5568">—</span>';
@@ -1825,7 +1828,7 @@ function goPage(p){currentPage=p;renderTable();window.scrollTo(0,document.queryS
 // ── CSV ────────────────────────────────────────────────────────
 function exportCSV(){
   if(!filteredContacts.length){alert('No hay contactos para exportar.');return;}
-  const csv=[['Nombre','Email','Telefono','Tags','Estado','Propietario','Canal','Anuncio','Fecha'],...filteredContacts.map(c=>[getName(c)||'',c.email||'',c.phone||'',(c.tags||[]).join('|'),getEstado(c),agentName(c.assignedTo),getCanal(c),getAnuncio(c),(c.lastActivity||c.dateAdded)?new Date(c.lastActivity||c.dateAdded).toLocaleDateString('es-CO'):''])].map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
+  const csv=[['Nombre','Email','Telefono','Tags','Estado','Propietario','Canal','Anuncio','Fecha'],...filteredContacts.map(c=>[getName(c)||'',c.email||'',c.phone||'',(c.tags||[]).join('|'),getEstado(c),agentName(c.assignedTo),getCanal(c),getAnuncio(c),(c.lastActivity||c.dateUpdated||c.dateAdded)?new Date(c.lastActivity||c.dateUpdated||c.dateAdded).toLocaleDateString('es-CO'):''])].map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8;'}));a.download=`contactos_${new Date().toISOString().slice(0,10)}.csv`;a.click();
 }
 
